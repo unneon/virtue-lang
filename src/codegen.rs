@@ -15,6 +15,12 @@ pub enum Backend {
     Qbe,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub enum Target {
+    X8664LinuxSyscall,
+    X8664LinuxGlibc,
+}
+
 pub const ALL_BACKENDS: &[Backend] = &[
     #[cfg(feature = "c")]
     Backend::C,
@@ -23,3 +29,5 @@ pub const ALL_BACKENDS: &[Backend] = &[
     #[cfg(feature = "qbe")]
     Backend::Qbe,
 ];
+
+pub const ALL_TARGETS: &[Target] = &[Target::X8664LinuxSyscall, Target::X8664LinuxGlibc];

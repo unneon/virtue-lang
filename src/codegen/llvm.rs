@@ -3,13 +3,14 @@ mod subprocess;
 pub use subprocess::compile_ir;
 
 use crate::ast::{BinaryOperator, UnaryOperator};
-use crate::vir::{Binding, Program, Statement, Type, Value};
+use crate::codegen::Target;
+use crate::vir::{Binding, Function, Program, Statement, Type, Value};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::{BasicType, BasicTypeEnum, StructType};
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, PointerValue};
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
 use std::num::NonZeroU32;
 
@@ -21,6 +22,9 @@ struct State<'a> {
     bindings: Option<Vec<Option<PointerValue<'a>>>>,
     struct_types: Vec<StructType<'a>>,
     vir: &'a Program<'a>,
+    target: Target,
+    malloc: Option<FunctionValue<'a>>,
+    syscall: Option<FunctionValue<'a>>,
     current_function: usize,
     temp_counter: usize,
 }
@@ -43,7 +47,9 @@ impl<'a> State<'a> {
 
     fn all_functions(&mut self) {
         for function_id in 0..self.vir.functions.len() {
-            if self.vir.functions[function_id].should_codegen() {
+            if self.vir.functions[function_id].should_codegen()
+                || self.vir.functions[function_id].is_extern
+            {
                 self.current_function = function_id;
                 self.function_declaration();
             }
@@ -57,6 +63,44 @@ impl<'a> State<'a> {
         }
     }
 
+    fn function_name<'f>(&self, function: &'f Function) -> &'f str {
+        if function.is_main && self.target == Target::X8664LinuxGlibc {
+            "main"
+        } else {
+            function.name.as_ref()
+        }
+    }
+
+    fn malloc_function(&mut self) -> FunctionValue<'a> {
+        if let Some(malloc) = self.malloc {
+            return malloc;
+        }
+        let function_type = self
+            .ctx
+            .ptr_type(AddressSpace::default())
+            .fn_type(&[self.ctx.i64_type().into()], false);
+        let malloc = self
+            .module
+            .add_function("malloc", function_type, Some(Linkage::External));
+        self.malloc = Some(malloc);
+        malloc
+    }
+
+    fn syscall_function(&mut self) -> FunctionValue<'a> {
+        if let Some(syscall) = self.syscall {
+            return syscall;
+        }
+        let function_type = self
+            .ctx
+            .i64_type()
+            .fn_type(&[self.ctx.i64_type().into()], true);
+        let syscall = self
+            .module
+            .add_function("syscall", function_type, Some(Linkage::External));
+        self.syscall = Some(syscall);
+        syscall
+    }
+
     fn function_declaration(&mut self) {
         let f = &self.vir.functions[self.current_function];
         let args: Vec<_> = f
@@ -65,13 +109,13 @@ impl<'a> State<'a> {
             .map(|arg| self.convert_type(&f.bindings[arg.binding.id()]).into())
             .collect();
         self.module.add_function(
-            f.name.as_ref(),
+            self.function_name(f),
             if f.return_type.is_void() {
                 self.ctx.void_type().fn_type(&args, false)
             } else {
                 self.convert_type(&f.return_type).fn_type(&args, false)
             },
-            Some(if f.is_main {
+            Some(if f.is_main || f.is_extern {
                 Linkage::External
             } else {
                 Linkage::Internal
@@ -88,7 +132,7 @@ impl<'a> State<'a> {
 
     fn function_preprocess_blocks(&mut self) {
         let f = &self.vir.functions[self.current_function];
-        let function = self.module.get_function(f.name.as_ref()).unwrap();
+        let function = self.module.get_function(self.function_name(f)).unwrap();
         let mut blocks = Vec::new();
         for block_id in 0..f.blocks.len() {
             let block = self
@@ -120,7 +164,7 @@ impl<'a> State<'a> {
 
     fn function_copy_args(&mut self) {
         let f = &self.vir.functions[self.current_function];
-        let function = self.module.get_function(f.name.as_ref()).unwrap();
+        let function = self.module.get_function(self.function_name(f)).unwrap();
 
         for (arg_id, arg) in f.value_args.iter().enumerate() {
             let arg_value = function.get_nth_param(arg_id as u32).unwrap();
@@ -152,18 +196,30 @@ impl<'a> State<'a> {
                         .builder
                         .build_int_mul(count, element_size, &size_temp)
                         .unwrap();
-                    self.syscall(
-                        Some(pointer),
-                        &[
-                            self.ctx.i64_type().const_int(9, false).into(),
-                            self.ctx.i64_type().const_int(0, false).into(),
-                            size.into(),
-                            self.ctx.i64_type().const_int(0x3, false).into(),
-                            self.ctx.i64_type().const_int(0x22, false).into(),
-                            self.ctx.i64_type().const_int((-1i64) as u64, true).into(),
-                            self.ctx.i64_type().const_int(0, false).into(),
-                        ],
-                    );
+                    match self.target {
+                        Target::X8664LinuxSyscall => self.syscall(
+                            Some(pointer),
+                            &[
+                                self.ctx.i64_type().const_int(9, false).into(),
+                                self.ctx.i64_type().const_int(0, false).into(),
+                                size.into(),
+                                self.ctx.i64_type().const_int(0x3, false).into(),
+                                self.ctx.i64_type().const_int(0x22, false).into(),
+                                self.ctx.i64_type().const_int((-1i64) as u64, true).into(),
+                                self.ctx.i64_type().const_int(0, false).into(),
+                            ],
+                        ),
+                        Target::X8664LinuxGlibc => {
+                            let malloc = self.malloc_function();
+                            let temp = self.temp();
+                            let result = self
+                                .builder
+                                .build_call(malloc, &[size.into()], &temp)
+                                .unwrap();
+                            let result = result.try_as_basic_value().basic().unwrap();
+                            self.store(pointer, result);
+                        }
+                    }
                 }
                 Statement::Assignment(left, right) => {
                     let right = self.load(right);
@@ -386,7 +442,7 @@ impl<'a> State<'a> {
                 Statement::Return(binding) => {
                     if let Some(binding) = binding {
                         let value = self.load(binding);
-                        if !function.is_main {
+                        if !function.is_main || self.target == Target::X8664LinuxGlibc {
                             self.builder.build_return(Some(&value)).unwrap();
                         } else {
                             self.syscall(
@@ -459,35 +515,45 @@ impl<'a> State<'a> {
     }
 
     fn syscall(&mut self, return_binding: Option<&Binding>, args: &[BasicMetadataValueEnum<'a>]) {
-        let arg_types = vec![self.ctx.i64_type().into(); args.len()];
-        let func_type = if let Some(return_binding) = return_binding {
-            self.convert_type(
-                &self.vir.functions[self.current_function].bindings[return_binding.id()],
-            )
-            .fn_type(&arg_types, false)
+        let result = if self.target == Target::X8664LinuxGlibc {
+            let func = self.syscall_function();
+            let temp = self.temp();
+            self.builder
+                .build_call(func, args, &temp)
+                .unwrap()
+                .try_as_basic_value()
         } else {
-            self.ctx.void_type().fn_type(&arg_types, false)
+            let arg_types = vec![self.ctx.i64_type().into(); args.len()];
+            let func_type = if let Some(return_binding) = return_binding {
+                self.convert_type(
+                    &self.vir.functions[self.current_function].bindings[return_binding.id()],
+                )
+                .fn_type(&arg_types, false)
+            } else {
+                self.ctx.void_type().fn_type(&arg_types, false)
+            };
+            let return_constraint = if return_binding.is_some() { "=r," } else { "" };
+            let registers = ["{rax}", "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}"]
+                [..args.len()]
+                .join(",");
+
+            let func = self.ctx.create_inline_asm(
+                func_type,
+                "syscall".to_owned(),
+                format!("{return_constraint}{registers}"),
+                true,
+                false,
+                None,
+                false,
+            );
+
+            self.builder
+                .build_indirect_call(func_type, func, args, "exit")
+                .unwrap()
+                .try_as_basic_value()
         };
-        let return_constraint = if return_binding.is_some() { "=r," } else { "" };
-        let registers =
-            ["{rax}", "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}"][..args.len()].join(",");
-
-        let func = self.ctx.create_inline_asm(
-            func_type,
-            "syscall".to_owned(),
-            format!("{return_constraint}{registers}"),
-            true,
-            false,
-            None,
-            false,
-        );
-
-        let result = self
-            .builder
-            .build_indirect_call(func_type, func, args, "exit")
-            .unwrap();
         if let Some(return_binding) = return_binding {
-            let result = result.try_as_basic_value().basic().unwrap();
+            let result = result.basic().unwrap();
             self.store(return_binding, result);
         }
     }
@@ -576,7 +642,7 @@ fn escape_string(text: &[&str]) -> String {
     full
 }
 
-pub fn make_ir<'a>(vir: &'a Program, ctx: &'a Context) -> Module<'a> {
+pub fn make_ir<'a>(vir: &'a Program, ctx: &'a Context, target: Target) -> Module<'a> {
     let mut state = State {
         ctx,
         builder: ctx.create_builder(),
@@ -585,6 +651,9 @@ pub fn make_ir<'a>(vir: &'a Program, ctx: &'a Context) -> Module<'a> {
         bindings: None,
         struct_types: Vec::new(),
         vir,
+        target,
+        malloc: None,
+        syscall: None,
         current_function: 0,
         temp_counter: 0,
     };

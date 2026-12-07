@@ -14,6 +14,7 @@ pub struct Program<'a> {
 pub struct Function<'a> {
     pub exported: bool,
     pub is_main: bool,
+    pub is_extern: bool,
     pub is_used: bool,
     pub name: Cow<'a, str>,
     pub value_args: Vec<Arg>,
@@ -149,7 +150,7 @@ impl Program<'_> {
 
 impl Function<'_> {
     pub fn should_codegen(&self) -> bool {
-        self.type_arg_substitutions.is_some() && self.is_used
+        !self.is_extern && self.type_arg_substitutions.is_some() && self.is_used
     }
 }
 

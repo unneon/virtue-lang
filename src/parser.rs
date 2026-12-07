@@ -1,6 +1,6 @@
 use crate::ast::{
     BinaryOperator, Enum, Expression, Format, FormatSegment, Function, IncrementDecrementOperator,
-    Module, Statement, Struct, Type, UnaryOperator,
+    Module, Signature, Statement, Struct, Type, UnaryOperator,
 };
 use crate::error::{Span, SpanExt, Spanned};
 use nom::branch::alt;
@@ -85,11 +85,13 @@ fn module(input: &str) -> Result<Module> {
     all_consuming(terminated(block(0), empty_lines))
         .map(|body| {
             let main = Function {
-                name: "_start",
-                args: Vec::new(),
-                return_type: Some(Type {
-                    segments: vec![Spanned::fake("i64")],
-                }),
+                signature: Signature {
+                    name: "_start",
+                    args: Vec::new(),
+                    return_type: Some(Type {
+                        segments: vec![Spanned::fake("i64")],
+                    }),
+                },
                 body,
             };
             let statements = vec![Statement::Function(main)];
@@ -116,6 +118,7 @@ fn statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
             while_statement(nesting),
             for_range_statement(nesting),
             func_statement(nesting),
+            extern_statement(),
             return_statement(),
             enum_statement(nesting),
             struct_statement(nesting),
@@ -249,26 +252,35 @@ fn for_range_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
 fn func_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
     preceded(
         keyword("func"),
-        cut((
-            preceded(sp, identifier),
-            preceded(
-                (sp, char('(')),
-                separated_list0(
-                    preceded(sp, char(',')),
-                    (preceded(sp, spanned(identifier)), preceded(sp, type_)),
-                ),
-            ),
-            preceded((sp, char(')')), opt(type_)),
-            preceded(newline, block(nesting + 1)),
-        )),
+        cut((signature(), preceded(newline, block(nesting + 1)))),
     )
-    .map(|(name, args, return_type, body)| {
-        Statement::Function(Function {
-            name,
-            args,
-            return_type,
-            body,
-        })
+    .map(|(signature, body)| Statement::Function(Function { signature, body }))
+}
+
+fn extern_statement<'a>() -> impl Parser<'a, Statement<'a>> {
+    preceded(
+        keyword("extern"),
+        cut((preceded(sp, keyword("func")), signature(), newline)),
+    )
+    .map(|(_, signature, ())| Statement::Extern(signature))
+}
+
+fn signature<'a>() -> impl Parser<'a, Signature<'a>> {
+    cut((
+        preceded(sp, identifier),
+        preceded(
+            (sp, char('(')),
+            separated_list0(
+                preceded(sp, char(',')),
+                (preceded(sp, spanned(identifier)), preceded(sp, type_)),
+            ),
+        ),
+        preceded((sp, char(')')), opt(type_)),
+    ))
+    .map(|(name, args, return_type)| Signature {
+        name,
+        args,
+        return_type,
     })
 }
 

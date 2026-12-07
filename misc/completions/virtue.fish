@@ -11,6 +11,9 @@ complete -c virtue -o b -x -d 'Select backend to use' -a "\
     c\t\"Use C backend\"\
     llvm\t\"Use LLVM backend\"\
     qbe\t\"Use QBE backend\""
+complete -c virtue -o t -x -d 'Select target ABI' -a "\
+    x86_64-linux-syscall\t\"Target raw Linux syscalls\"\
+    x86_64-linux-glibc\t\"Target glibc\""
 complete -c virtue -o e -x -d 'Select error format to use' -a "\
     github-actions\t\"Emit errors as GitHub Actions workflow commands\"\
     terminal\t\"Emit errors in human-readable text format\""

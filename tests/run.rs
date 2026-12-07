@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
-use virtue::codegen::{ALL_BACKENDS, Backend};
+use virtue::codegen::{ALL_BACKENDS, ALL_TARGETS, Backend, Target};
 use virtue::error::terminal::{NO_COLORS, format_errors};
 use virtue::util::tempfile;
 
@@ -27,6 +27,7 @@ struct Directives {
     output: String,
     ignore: bool,
     ignore_backend: HashSet<Backend>,
+    ignore_target: HashSet<Target>,
 }
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
@@ -41,23 +42,30 @@ fn find_tests() -> Result<Vec<Trial>, Box<dyn Error>> {
         match file.kind {
             TestKind::Pass => {
                 let file = Arc::new(file);
-                for backend in ALL_BACKENDS {
-                    let name = &file.name;
-                    let backend_name = match backend {
-                        #[cfg(feature = "c")]
-                        Backend::C => "c",
-                        #[cfg(feature = "llvm")]
-                        Backend::Llvm => "llvm",
-                        #[cfg(feature = "qbe")]
-                        Backend::Qbe => "qbe",
-                    };
-                    let name = format!("pass::{name}::{backend_name}");
-                    let file = Arc::clone(&file);
-                    let ignore =
-                        file.directives.ignore || file.directives.ignore_backend.contains(&backend);
-                    let runner = move || run_pass(file, *backend);
-                    let trial = Trial::test(name, runner).with_ignored_flag(ignore);
-                    tests.push(trial);
+                for target in ALL_TARGETS {
+                    for backend in ALL_BACKENDS {
+                        let name = &file.name;
+                        let target_name = match target {
+                            Target::X8664LinuxSyscall => "syscall",
+                            Target::X8664LinuxGlibc => "glibc",
+                        };
+                        let backend_name = match backend {
+                            #[cfg(feature = "c")]
+                            Backend::C => "c",
+                            #[cfg(feature = "llvm")]
+                            Backend::Llvm => "llvm",
+                            #[cfg(feature = "qbe")]
+                            Backend::Qbe => "qbe",
+                        };
+                        let name = format!("pass::{name}::{target_name}::{backend_name}");
+                        let file = Arc::clone(&file);
+                        let ignore = file.directives.ignore
+                            || file.directives.ignore_backend.contains(backend)
+                            || file.directives.ignore_target.contains(target);
+                        let runner = move || run_pass(file, *target, *backend);
+                        let trial = Trial::test(name, runner).with_ignored_flag(ignore);
+                        tests.push(trial);
+                    }
                 }
             }
             TestKind::Fail => {
@@ -106,10 +114,13 @@ fn parse_directives(source: &str) -> Directives {
         output: String::new(),
         ignore: false,
         ignore_backend: HashSet::new(),
+        ignore_target: HashSet::new(),
     };
     for line in lines.into_iter().rev() {
         if line == "# ignore" {
             directives.ignore = true;
+        } else if line == "# ignore-glibc" {
+            directives.ignore_target.insert(Target::X8664LinuxGlibc);
         } else if line == "# ignore-c" {
             #[cfg(feature = "c")]
             directives.ignore_backend.insert(Backend::C);
@@ -129,7 +140,7 @@ fn parse_directives(source: &str) -> Directives {
     directives
 }
 
-fn run_pass(test: Arc<TestFile>, backend: Backend) -> Result<(), Failed> {
+fn run_pass(test: Arc<TestFile>, target: Target, backend: Backend) -> Result<(), Failed> {
     let ast = match virtue::parser::parse(&test.source) {
         Ok(ast) => ast,
         Err(e) => {
@@ -137,7 +148,7 @@ fn run_pass(test: Arc<TestFile>, backend: Backend) -> Result<(), Failed> {
             return Err(format!("\x1B[1mparse error:\x1B[0m\n{e}").into());
         }
     };
-    let vir = match virtue::typecheck::typecheck(&ast) {
+    let vir = match virtue::typecheck::typecheck(&ast, target) {
         Ok(vir) => vir,
         Err(e) => {
             let e = format_errors(&e, &test.source, "test.virtue", &NO_COLORS);
@@ -156,8 +167,8 @@ fn run_pass(test: Arc<TestFile>, backend: Backend) -> Result<(), Failed> {
     let intermediate = match backend {
         #[cfg(feature = "c")]
         Backend::C => {
-            let c = virtue::codegen::c::make_c(&vir);
-            if let Err(e) = virtue::codegen::c::compile_c(&c, Some(output_file.path())) {
+            let c = virtue::codegen::c::make_c(&vir, target);
+            if let Err(e) = virtue::codegen::c::compile_c(&c, target, Some(output_file.path())) {
                 return Err(format!(
                     "\x1B[1m{intermediate_name}:\x1B[0m\n{c}\n\x1B[1mc error:\x1B[0m\n{e}"
                 )
@@ -168,8 +179,9 @@ fn run_pass(test: Arc<TestFile>, backend: Backend) -> Result<(), Failed> {
         #[cfg(feature = "llvm")]
         Backend::Llvm => {
             let ctx = inkwell::context::Context::create();
-            let ir = virtue::codegen::llvm::make_ir(&vir, &ctx);
-            if let Err(e) = virtue::codegen::llvm::compile_ir(&ir, Some(output_file.path())) {
+            let ir = virtue::codegen::llvm::make_ir(&vir, &ctx, target);
+            if let Err(e) = virtue::codegen::llvm::compile_ir(&ir, target, Some(output_file.path()))
+            {
                 let ir = ir.to_string();
                 return Err(format!(
                     "\x1B[1m{intermediate_name}:\x1B[0m\n{ir}\n\x1B[1mllvm error:\x1B[0m\n{e}"
@@ -180,8 +192,9 @@ fn run_pass(test: Arc<TestFile>, backend: Backend) -> Result<(), Failed> {
         }
         #[cfg(feature = "qbe")]
         Backend::Qbe => {
-            let il = virtue::codegen::qbe::make_il(&vir);
-            if let Err(e) = virtue::codegen::qbe::compile_il(&il, Some(output_file.path())) {
+            let il = virtue::codegen::qbe::make_il(&vir, target);
+            if let Err(e) = virtue::codegen::qbe::compile_il(&il, target, Some(output_file.path()))
+            {
                 return Err(format!(
                     "\x1B[1m{intermediate_name}:\x1B[0m\n{il}\n\x1B[1mqbe error:\x1B[0m\n{e}"
                 )
@@ -212,7 +225,7 @@ fn run_pass(test: Arc<TestFile>, backend: Backend) -> Result<(), Failed> {
 
 fn run_fail(test: TestFile) -> Result<(), Failed> {
     let errors = match virtue::parser::parse(&test.source) {
-        Ok(ast) => match virtue::typecheck::typecheck(&ast) {
+        Ok(ast) => match virtue::typecheck::typecheck(&ast, Target::X8664LinuxSyscall) {
             Ok(vir) => return Err(format!("\x1B[1mVIR:\x1B[0m\n{vir:?}").into()),
             Err(errors) => errors,
         },
@@ -221,12 +234,7 @@ fn run_fail(test: TestFile) -> Result<(), Failed> {
     let actual_stderr: String = format_errors(&errors, &test.source, "test.virtue", &NO_COLORS);
     let expected_stderr = &test.directives.output;
     if actual_stderr != *expected_stderr {
-        if std::env::var("VIRTUE_LANG_BLESS")
-            .ok()
-            .as_ref()
-            .map(String::as_str)
-            == Some("1")
-        {
+        if std::env::var("VIRTUE_LANG_BLESS").ok().as_deref() == Some("1") {
             let source = &test.source;
             let directives = actual_stderr
                 .lines()

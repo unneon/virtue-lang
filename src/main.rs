@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use virtue::codegen::Backend;
+use virtue::codegen::{Backend, Target};
 use virtue::error::terminal::ANSI_COLORS;
 use virtue::error::{Error, ErrorFormat, github_actions, terminal};
 
@@ -10,6 +10,7 @@ struct Options {
     output_path: Option<PathBuf>,
     format: Format,
     backend: Backend,
+    target: Target,
     error_format: ErrorFormat,
 }
 
@@ -40,6 +41,9 @@ const USAGE: &str = r#"virtue [OPTIONS] file.virtue
         c
         llvm (default)
         qbe
+    -t <target>       target ABI among:
+        x86_64-linux-syscall (default)
+        x86_64-linux-glibc
     -e <error format> generate error format among:
         github-actions (default if GITHUB_ACTIONS set)
         terminal (default otherwise)"#;
@@ -57,7 +61,7 @@ fn main() {
         output(format_args!("{ast:#?}"), output_path);
     }
 
-    let vir = match virtue::typecheck::typecheck(&ast) {
+    let vir = match virtue::typecheck::typecheck(&ast, options.target) {
         Ok(vir) => vir,
         Err(errors) => output_errors(&errors, &source, &options),
     };
@@ -68,32 +72,32 @@ fn main() {
     match options.backend {
         #[cfg(feature = "c")]
         Backend::C => {
-            let c = virtue::codegen::c::make_c(&vir);
+            let c = virtue::codegen::c::make_c(&vir, options.target);
             if options.format == Format::C {
                 output(c, output_path);
             }
 
-            virtue::codegen::c::compile_c(&c, output_path).unwrap();
+            virtue::codegen::c::compile_c(&c, options.target, output_path).unwrap();
         }
         #[cfg(feature = "llvm")]
         Backend::Llvm => {
             let ctx = inkwell::context::Context::create();
-            let ir = virtue::codegen::llvm::make_ir(&vir, &ctx);
+            let ir = virtue::codegen::llvm::make_ir(&vir, &ctx, options.target);
             if options.format == Format::LlvmIr {
                 let text_ir = ir.to_string();
                 output(text_ir, output_path);
             }
 
-            virtue::codegen::llvm::compile_ir(&ir, output_path).unwrap();
+            virtue::codegen::llvm::compile_ir(&ir, options.target, output_path).unwrap();
         }
         #[cfg(feature = "qbe")]
         Backend::Qbe => {
-            let il = virtue::codegen::qbe::make_il(&vir);
+            let il = virtue::codegen::qbe::make_il(&vir, options.target);
             if options.format == Format::QbeIl {
                 output(il, output_path);
             }
 
-            virtue::codegen::qbe::compile_il(&il, output_path).unwrap();
+            virtue::codegen::qbe::compile_il(&il, options.target, output_path).unwrap();
         }
     }
 }
@@ -103,6 +107,7 @@ fn options() -> Options {
     let mut output_path = None;
     let mut format = None;
     let mut backend = None;
+    let mut target = None;
     let mut error_format = None;
 
     let mut args = std::env::args_os().skip(1);
@@ -174,6 +179,20 @@ fn options() -> Options {
             } else {
                 error("option -b specified to unknown backend");
             });
+        } else if arg == "-t" {
+            if target.is_some() {
+                error("option -t specified more than once");
+            }
+            let Some(arg) = args.next() else {
+                error("option -t requires an argument");
+            };
+            target = Some(if arg == "x86_64-linux-syscall" {
+                Target::X8664LinuxSyscall
+            } else if arg == "x86_64-linux-glibc" {
+                Target::X8664LinuxGlibc
+            } else {
+                error("option -t specified to unknown target")
+            });
         } else if arg == "-e" {
             if error_format.is_some() {
                 error("option -e specified more than once");
@@ -215,6 +234,7 @@ fn options() -> Options {
         #[cfg(not(feature = "llvm"))]
         None => error("default llvm backend not enabled"),
     };
+    let target = target.unwrap_or(Target::X8664LinuxSyscall);
     let error_format = match error_format {
         Some(error_format) => error_format,
         None if std::env::var_os("GITHUB_ACTIONS").is_some() => ErrorFormat::GithubActions,
@@ -239,6 +259,7 @@ fn options() -> Options {
         output_path,
         format,
         backend,
+        target,
         error_format,
     }
 }

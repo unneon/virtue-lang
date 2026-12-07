@@ -1,14 +1,18 @@
+use crate::codegen::Target;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub fn compile_c(c: &str, output_path: Option<&Path>) -> Result<(), String> {
+pub fn compile_c(c: &str, target: Target, output_path: Option<&Path>) -> Result<(), String> {
     let mut command = Command::new("cc");
     if let Some(output_path) = output_path {
         command.arg("-o").arg(output_path);
     }
+    if target == Target::X8664LinuxSyscall {
+        command.args(["-nostdlib", "-static"]);
+    }
     let mut child = command
-        .args(["-nostdlib", "-static", "-x", "c", "-"])
+        .args(["-x", "c", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

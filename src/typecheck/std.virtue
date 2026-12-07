@@ -26,11 +26,8 @@ func virtue_add_list(left list t, right list t, t type) list t
         result[left.length + i] = right[i]
     return result
 
-func virtue_print_raw(pointer ptr i8, length i64)
-    syscall(1, 1, pointer, length)
-
 func virtue_print_str(s string)
-    syscall(1, 1, s.pointer, s.length)
+    virtue_print_raw(s.pointer, s.length)
 
 func virtue_print_int(n i64)
     is_negative = n < 0
@@ -50,7 +47,7 @@ func virtue_print_int(n i64)
     if is_negative
         s[s.length - i - 1] = 45
         i++
-    syscall(1, 1, s.pointer + s.length - i, i)
+    virtue_print_raw(s.pointer + s.length - i, i)
 
 func virtue_print_bool(x bool)
     if x

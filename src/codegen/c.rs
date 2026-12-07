@@ -3,6 +3,7 @@ mod subprocess;
 pub use subprocess::compile_c;
 
 use crate::ast::{BinaryOperator, UnaryOperator};
+use crate::codegen::Target;
 use crate::vir;
 use crate::vir::{Binding, Function, Program, Statement, Type};
 use std::fmt::Write;
@@ -10,6 +11,7 @@ use std::fmt::Write;
 struct State<'a> {
     c: String,
     vir: &'a Program<'a>,
+    target: Target,
     current_function: usize,
     temporary_counter: usize,
     extended_register_counter: usize,
@@ -98,11 +100,20 @@ impl State<'_> {
             Statement::Alloc(pointer, length) => {
                 let pointer_id = pointer.id();
                 let length = convert_value(length);
-                let size = self.make_temporary();
-                self.write(format!(
-                    "    long long tmp{size} = {length} * sizeof(*_{pointer_id});"
-                ));
-                self.malloc(pointer, Value::Temporary(size));
+                match self.target {
+                    Target::X8664LinuxSyscall => {
+                        let size = self.make_temporary();
+                        self.write(format!(
+                            "    long long tmp{size} = {length} * sizeof(*_{pointer_id});"
+                        ));
+                        self.malloc(pointer, Value::Temporary(size));
+                    }
+                    Target::X8664LinuxGlibc => {
+                        self.write(format!(
+                            "    _{pointer_id} = malloc({length} * sizeof(*_{pointer_id}));"
+                        ));
+                    }
+                }
             }
             Statement::Assignment(left, right) => {
                 if !self.vir.functions[self.current_function].bindings[left.id()].is_void() {
@@ -194,7 +205,9 @@ impl State<'_> {
                 self.write(format!("    else goto b{false_block};"));
             }
             Statement::Return(value) => {
-                if !self.vir.functions[self.current_function].is_main {
+                if !self.vir.functions[self.current_function].is_main
+                    || self.target == Target::X8664LinuxGlibc
+                {
                     if let Some(value) = value {
                         let value = convert_value(value);
                         self.write(format!("    return {value};"));
@@ -205,10 +218,17 @@ impl State<'_> {
                     self.syscall(None, &[Value::Const(60), value.unwrap().into()]);
                 }
             }
-            Statement::Syscall(result, args) => {
-                let args: Vec<_> = args.iter().copied().map(Value::from).collect();
-                self.syscall(Some(result), &args);
-            }
+            Statement::Syscall(result, args) => match self.target {
+                Target::X8664LinuxSyscall => {
+                    let args: Vec<_> = args.iter().copied().map(Value::from).collect();
+                    self.syscall(Some(result), &args);
+                }
+                Target::X8664LinuxGlibc => {
+                    let result_id = result.id();
+                    let args: Vec<_> = args.iter().map(convert_value).collect();
+                    self.write(format!("    _{result_id} = syscall({});", args.join(", ")));
+                }
+            },
             Statement::UnaryOperator(result, op, arg) => {
                 let result_id = result.id();
                 let arg = convert_value(arg);
@@ -224,7 +244,11 @@ impl State<'_> {
 
     fn function_signature(&self, function: &Function) -> String {
         let return_type = convert_type(&function.return_type);
-        let name = function.name.as_ref();
+        let name = if function.is_main && self.target == Target::X8664LinuxGlibc {
+            "main"
+        } else {
+            function.name.as_ref()
+        };
         let mut args = String::new();
         for (arg_index, arg_binding) in function.bindings[..function.value_args.len()]
             .iter()
@@ -343,16 +367,21 @@ fn convert_type(type_: &Type) -> String {
     }
 }
 
-pub fn make_c(vir: &Program) -> String {
+pub fn make_c(vir: &Program, target: Target) -> String {
     let mut state = State {
         c: String::new(),
         vir,
+        target,
         current_function: 0,
         temporary_counter: 0,
         extended_register_counter: 0,
     };
 
     state.write("#include <stdint.h>");
+    if target == Target::X8664LinuxGlibc {
+        state.write("#include <stdlib.h>");
+        state.write("#include <unistd.h>");
+    }
     state.declare_structs();
     state.declare_functions();
     state.declare_strings();

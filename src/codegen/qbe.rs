@@ -3,6 +3,7 @@ mod subprocess;
 pub use subprocess::compile_il;
 
 use crate::ast::{BinaryOperator, UnaryOperator};
+use crate::codegen::Target;
 use crate::vir;
 use crate::vir::{Binding, Function, Program, Statement, Type};
 use qbe::Type::{
@@ -14,6 +15,7 @@ use std::sync::Arc;
 struct State<'a> {
     vir: &'a Program<'a>,
     vir_func: &'a Function<'a>,
+    target: Target,
     il: qbe::Module,
     aggregates: &'a Vec<Option<Arc<TypeDef>>>,
     func: qbe::Function,
@@ -30,22 +32,28 @@ impl<'a> State<'a> {
                         count.into(),
                         Value::Const(self.vir.byte_size(&element_type) as u64),
                     ));
-                    self.assign(
-                        pointer,
-                        Instr::Call(
-                            "syscall".to_owned(),
-                            vec![
-                                (Long, Value::Const(9)),
-                                (Long, Value::Const(0)),
-                                (Long, size),
-                                (Long, Value::Const(0x3)),
-                                (Long, Value::Const(0x22)),
-                                (Long, Value::Const(u64::MAX)),
-                                (Long, Value::Const(0)),
-                            ],
-                            None,
+                    match self.target {
+                        Target::X8664LinuxSyscall => self.assign(
+                            pointer,
+                            Instr::Call(
+                                "syscall".to_owned(),
+                                vec![
+                                    (Long, Value::Const(9)),
+                                    (Long, Value::Const(0)),
+                                    (Long, size),
+                                    (Long, Value::Const(0x3)),
+                                    (Long, Value::Const(0x22)),
+                                    (Long, Value::Const(u64::MAX)),
+                                    (Long, Value::Const(0)),
+                                ],
+                                None,
+                            ),
                         ),
-                    );
+                        Target::X8664LinuxGlibc => self.assign(
+                            pointer,
+                            Instr::Call("malloc".to_owned(), vec![(Long, size)], None),
+                        ),
+                    }
                 }
                 Statement::Assignment(left, right) => {
                     let right_type = self.value_type(right);
@@ -172,7 +180,7 @@ impl<'a> State<'a> {
                     return;
                 }
                 Statement::Return(result) => {
-                    if !self.vir_func.is_main {
+                    if !self.vir_func.is_main || self.target == Target::X8664LinuxGlibc {
                         self.execute(Instr::Ret(result.as_ref().map(From::from)));
                     } else {
                         self.execute(Instr::Call(
@@ -274,7 +282,7 @@ impl From<&vir::Value> for Value {
     }
 }
 
-pub fn make_il(vir: &Program) -> String {
+pub fn make_il(vir: &Program, target: Target) -> String {
     let aggregates: Vec<Option<Arc<TypeDef>>> = vir
         .structs
         .iter()
@@ -299,6 +307,7 @@ pub fn make_il(vir: &Program) -> String {
     let mut state = State {
         vir,
         vir_func: &vir.functions[0],
+        target,
         il: qbe::Module::new(),
         aggregates: &aggregates,
         func: qbe::Function::default(),
@@ -330,6 +339,11 @@ pub fn make_il(vir: &Program) -> String {
         } else {
             Linkage::private()
         };
+        let name = if function.is_main && target == Target::X8664LinuxGlibc {
+            "main"
+        } else {
+            function.name.as_ref()
+        };
         let args = function
             .value_args
             .iter()
@@ -343,7 +357,7 @@ pub fn make_il(vir: &Program) -> String {
         state.vir_func = function;
         state.func = qbe::Function::new(
             linkage,
-            function.name.as_ref(),
+            name,
             args,
             match function.return_type {
                 Type::Void => None,

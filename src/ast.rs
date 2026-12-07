@@ -19,6 +19,7 @@ pub enum Statement<'a> {
     },
     Enum(Enum<'a>),
     Expression(Spanned<Expression<'a>>),
+    Extern(Signature<'a>),
     ForRange {
         index: &'a str,
         lower: Spanned<Expression<'a>>,
@@ -57,10 +58,15 @@ pub struct Enum<'a> {
 
 #[derive(Debug)]
 pub struct Function<'a> {
+    pub signature: Signature<'a>,
+    pub body: Vec<Statement<'a>>,
+}
+
+#[derive(Debug)]
+pub struct Signature<'a> {
     pub name: &'a str,
     pub args: Vec<(Spanned<&'a str>, Type<'a>)>,
     pub return_type: Option<Type<'a>>,
-    pub body: Vec<Statement<'a>>,
 }
 
 #[derive(Debug)]

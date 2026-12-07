@@ -1,8 +1,9 @@
 pub mod std;
 
 use crate::ast::{BinaryOperator, FormatSegment, IncrementDecrementOperator, UnaryOperator};
+use crate::codegen::Target;
 use crate::error::{Error, Span, SpanExt, Spanned};
-use crate::typecheck::std::{STD_AST, STRING};
+use crate::typecheck::std::{STRING, std_ast};
 use crate::vir::{Binding, Type, Value};
 use crate::{ast, vir};
 use ::std::borrow::Cow;
@@ -36,15 +37,28 @@ enum TypeArgContext<'a> {
 
 impl<'a> State<'a> {
     fn preprocess_function(&mut self, function: &'a ast::Function<'a>) {
-        let id = self.functions.len();
-        self.function_map.insert(function.name, id);
+        self.preprocess_function_(&function.signature, &function.body, false);
+    }
 
-        let type_arg_map = collect_type_args(&function.args);
+    fn preprocess_extern_function(&mut self, signature: &'a ast::Signature<'a>) {
+        self.preprocess_function_(signature, &[], true);
+    }
+
+    fn preprocess_function_(
+        &mut self,
+        signature: &'a ast::Signature<'a>,
+        body: &'a [ast::Statement<'a>],
+        is_extern: bool,
+    ) {
+        let id = self.functions.len();
+        self.function_map.insert(signature.name, id);
+
+        let type_arg_map = collect_type_args(&signature.args);
         let mut value_args = Vec::new();
         let mut all_args = Vec::new();
         let mut bindings = Vec::new();
         let mut binding_map = HashMap::new();
-        for (name, type_) in &function.args {
+        for (name, type_) in &signature.args {
             if !type_.is_type() {
                 let binding = Binding::FunctionScope(bindings.len());
                 let type_ = self.resolve_ast_type_nocf(type_, &type_arg_map);
@@ -53,22 +67,23 @@ impl<'a> State<'a> {
                 binding_map.insert(**name, binding);
             }
         }
-        for (_, type_) in &function.args {
+        for (_, type_) in &signature.args {
             if !type_.is_type() {
                 all_args.push(vir::AnyArg::Value);
             } else {
                 all_args.push(vir::AnyArg::Type);
             }
         }
-        let return_type = match &function.return_type {
+        let return_type = match &signature.return_type {
             Some(return_type) => self.resolve_ast_type_nocf(return_type, &type_arg_map),
             None => Type::Void,
         };
         self.functions.push(vir::Function {
-            exported: function.name == "_start",
-            is_main: function.name == "_start",
+            exported: signature.name == "_start",
+            is_main: signature.name == "_start",
+            is_extern,
             is_used: false,
-            name: Cow::Borrowed(function.name),
+            name: Cow::Borrowed(signature.name),
             value_args,
             all_args,
             return_type,
@@ -81,10 +96,12 @@ impl<'a> State<'a> {
             },
             type_arg_map,
             blocks: Vec::new(),
-            ast_block: &function.body,
+            ast_block: body,
         });
 
-        self.preprocess_block(&function.body);
+        if !is_extern {
+            self.preprocess_block(body);
+        }
     }
 
     fn preprocess_block(&mut self, statements: &'a [ast::Statement<'a>]) {
@@ -94,6 +111,7 @@ impl<'a> State<'a> {
                 ast::Statement::AssignmentBinary { .. } => {}
                 ast::Statement::Enum(enum_) => self.preprocess_enum(enum_),
                 ast::Statement::Expression(_) => {}
+                ast::Statement::Extern(signature) => self.preprocess_extern_function(signature),
                 ast::Statement::ForRange { .. } => {}
                 ast::Statement::Function(function) => self.preprocess_function(function),
                 ast::Statement::If { .. } => {}
@@ -156,14 +174,16 @@ impl<'a> State<'a> {
     fn process_all_functions(&mut self) {
         let mut current_function = 0;
         while current_function < self.functions.len() {
-            self.current_function = Some(current_function);
-            self.current_block = self.make_block();
-            let fallthrough = self.process_block(self.functions[current_function].ast_block);
-            if fallthrough == Fallthrough::Reachable {
-                if self.current_function().is_main {
-                    self.add_statement(vir::Statement::Return(Some(Value::ConstInt(0))));
-                } else if self.current_function().return_type.is_void() {
-                    self.add_statement(vir::Statement::Return(None));
+            if !self.functions[current_function].is_extern {
+                self.current_function = Some(current_function);
+                self.current_block = self.make_block();
+                let fallthrough = self.process_block(self.functions[current_function].ast_block);
+                if fallthrough == Fallthrough::Reachable {
+                    if self.current_function().is_main {
+                        self.add_statement(vir::Statement::Return(Some(Value::ConstInt(0))));
+                    } else if self.current_function().return_type.is_void() {
+                        self.add_statement(vir::Statement::Return(None));
+                    }
                 }
             }
             current_function += 1;
@@ -198,6 +218,7 @@ impl<'a> State<'a> {
                 ast::Statement::Expression(expression) => {
                     self.process_expression(expression);
                 }
+                ast::Statement::Extern(_) => {}
                 ast::Statement::ForRange {
                     index,
                     lower,
@@ -981,6 +1002,7 @@ impl<'a> State<'a> {
                 let instantiated = vir::Function {
                     exported: false,
                     is_main: false,
+                    is_extern: false,
                     is_used: false,
                     name: Cow::Owned(format!("g{instantiation_id}_{f_name}")),
                     value_args: f.value_args.clone(),
@@ -1331,7 +1353,10 @@ fn collect_type_args<'a>(args: &'a [(Spanned<&'a str>, ast::Type<'a>)]) -> HashM
     map
 }
 
-pub fn typecheck<'a>(ast: &'a ast::Module<'a>) -> Result<vir::Program<'a>, Vec<Error>> {
+pub fn typecheck<'a>(
+    ast: &'a ast::Module<'a>,
+    target: Target,
+) -> Result<vir::Program<'a>, Vec<Error>> {
     let mut state = State {
         functions: Vec::new(),
         function_map: HashMap::new(),
@@ -1345,7 +1370,7 @@ pub fn typecheck<'a>(ast: &'a ast::Module<'a>) -> Result<vir::Program<'a>, Vec<E
         current_block: 0,
     };
 
-    state.preprocess_block(&STD_AST.statements);
+    state.preprocess_block(&std_ast(target).statements);
     state.preprocess_block(&ast.statements);
     state.process_all_functions();
     state.compute_used();

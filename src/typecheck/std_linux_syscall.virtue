@@ -1,0 +1,2 @@
+func virtue_print_raw(pointer ptr i8, length i64)
+    syscall(1, 1, pointer, length)
