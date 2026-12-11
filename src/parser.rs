@@ -70,7 +70,7 @@ pub fn parse(input: &str) -> std::result::Result<Module, Vec<crate::error::Error
             };
             let note_span = Span {
                 start: position,
-                end: position - 1,
+                end: position.saturating_sub(1),
             };
             Err(vec![crate::error::Error {
                 message: "parse error",
@@ -133,7 +133,7 @@ fn variable_declaration_statement<'a>() -> impl Parser<'a, Statement<'a>> {
     (
         spanned(spanned(identifier).map(Expression::Variable)),
         preceded(sp, opt(type_)),
-        delimited((sp, char('='), sp), expression(), newline),
+        delimited((sp, char('='), sp), expression(), eol),
     )
         .map(|(left, type_, right)| Statement::Assignment { left, type_, right })
 }
@@ -175,7 +175,7 @@ fn assignment_binary_statement<'a>() -> impl Parser<'a, Statement<'a>> {
 fn assingment_statement<'a>() -> impl Parser<'a, Statement<'a>> {
     (
         expression(),
-        preceded((sp, char('='), sp), cut(terminated(expression(), newline))),
+        preceded((sp, char('='), sp), cut(terminated(expression(), eol))),
     )
         .map(|(left, right)| Statement::Assignment {
             left,
@@ -185,7 +185,7 @@ fn assingment_statement<'a>() -> impl Parser<'a, Statement<'a>> {
 }
 
 fn expression_statement<'a>() -> impl Parser<'a, Statement<'a>> {
-    terminated(expression(), newline).map(Statement::Expression)
+    terminated(expression(), eol).map(Statement::Expression)
 }
 
 fn if_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
@@ -193,7 +193,7 @@ fn if_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
         (keyword("if"), sp),
         cut((
             expression(),
-            preceded(newline, block(nesting + 1)),
+            preceded(eol, block(nesting + 1)),
             opt(else_block(nesting)),
         )),
     )
@@ -210,22 +210,19 @@ fn if_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
 fn else_block<'a>(nesting: usize) -> impl Parser<'a, Vec<Statement<'a>>> {
     preceded(
         (indentiation(nesting), keyword("else"), sp),
-        cut(preceded(newline, block(nesting + 1))),
+        cut(preceded(eol, block(nesting + 1))),
     )
 }
 
 fn print_statement<'a>() -> impl Parser<'a, Statement<'a>> {
-    preceded(
-        (keyword("print"), sp),
-        cut(terminated(format_string, newline)),
-    )
-    .map(|fmt| Statement::Print { fmt })
+    preceded((keyword("print"), sp), cut(terminated(format_string, eol)))
+        .map(|fmt| Statement::Print { fmt })
 }
 
 fn while_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
     (
         preceded((keyword("while"), sp), expression()),
-        preceded(newline, block(nesting + 1)),
+        preceded(eol, block(nesting + 1)),
     )
         .map(|(condition, body)| Statement::While { condition, body })
 }
@@ -236,7 +233,7 @@ fn for_range_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
         preceded((sp, keyword("from"), sp), expression()),
         preceded((sp, keyword("to"), sp), expression()),
         opt(preceded((sp, keyword("by"), sp), expression())),
-        preceded(newline, block(nesting + 1)),
+        preceded(eol, block(nesting + 1)),
     )
         .map(|(index, lower, upper, step, body)| Statement::ForRange {
             index,
@@ -250,7 +247,7 @@ fn for_range_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
 fn func_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
     preceded(
         keyword("func"),
-        cut((signature(), preceded(newline, block(nesting + 1)))),
+        cut((signature(), preceded(eol, block(nesting + 1)))),
     )
     .map(|(signature, body)| Statement::Function(Function { signature, body }))
 }
@@ -258,7 +255,7 @@ fn func_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
 fn extern_statement<'a>() -> impl Parser<'a, Statement<'a>> {
     preceded(
         keyword("extern"),
-        cut((preceded(sp, keyword("func")), signature(), newline)),
+        cut((preceded(sp, keyword("func")), signature(), eol)),
     )
     .map(|(_, signature, ())| Statement::Extern(signature))
 }
@@ -283,8 +280,7 @@ fn signature<'a>() -> impl Parser<'a, Signature<'a>> {
 }
 
 fn return_statement<'a>() -> impl Parser<'a, Statement<'a>> {
-    delimited((keyword("return"), sp), expression(), newline)
-        .map(|value| Statement::Return { value })
+    delimited((keyword("return"), sp), expression(), eol).map(|value| Statement::Return { value })
 }
 
 fn enum_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
@@ -293,11 +289,11 @@ fn enum_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
         cut((
             identifier,
             preceded(
-                (sp, newline),
+                (sp, eol),
                 many0(delimited(
                     (empty_lines, indentiation(nesting + 1)),
                     identifier,
-                    newline,
+                    eol,
                 )),
             ),
         )),
@@ -320,12 +316,12 @@ fn struct_statement<'a>(nesting: usize) -> impl Parser<'a, Statement<'a>> {
                     ),
                     (sp, char(')')),
                 )),
-                (sp, newline),
+                (sp, eol),
             ),
             many0(delimited(
                 (empty_lines, indentiation(nesting + 1)),
                 (identifier, type_),
-                newline,
+                eol,
             )),
         )),
     )
@@ -680,7 +676,7 @@ fn empty_lines(input: &str) -> Result<()> {
 }
 
 fn comment(input: &str) -> Result<()> {
-    (tag("#"), take_while(|c| c != '\n'), char('\n'))
+    (tag("#"), take_while(|c| c != '\n'), opt(char('\n')))
         .map(|_| ())
         .parse(input)
 }
@@ -700,6 +696,17 @@ fn newline(input: &str) -> Result<()> {
             position: input.len(),
         })
     })
+}
+
+fn eol(input: &str) -> Result<()> {
+    alt((char('\n').map(|_| ()), eof.map(|_| ())))
+        .parse(input)
+        .map_err(|e| {
+            e.map(|_: ()| ParseError::Expected {
+                element: ParseElement::Newline,
+                position: input.len(),
+            })
+        })
 }
 
 fn sp(input: &str) -> Result<()> {
