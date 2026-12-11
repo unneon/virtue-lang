@@ -1,6 +1,6 @@
 use crate::ast::{
     BinaryOperator, Enum, Expression, Format, FormatSegment, Function, IncrementDecrementOperator,
-    Module, Signature, Statement, Struct, Type, UnaryOperator,
+    Module, Signature, Statement, Struct, Type, TypeSegment, UnaryOperator,
 };
 use crate::error::{Span, SpanExt, Spanned};
 use nom::branch::alt;
@@ -88,9 +88,7 @@ fn module(input: &str) -> Result<Module> {
                 signature: Signature {
                     name: "_start",
                     args: Vec::new(),
-                    return_type: Some(Type {
-                        segments: vec![Spanned::fake("i64")],
-                    }),
+                    return_type: Some(Type::named("i64")),
                 },
                 body,
             };
@@ -634,9 +632,37 @@ fn variable_reference(input: &str) -> Result<Expression> {
 }
 
 fn type_(input: &str) -> Result<Type> {
-    many1(preceded(sp, spanned(identifier)))
+    many1(preceded(sp, type_segment()))
         .map(|segments| Type { segments })
         .parse(input)
+}
+
+fn type_segment<'a>() -> impl Parser<'a, Spanned<TypeSegment<'a>>> {
+    alt((type_segment_function(), type_segment_identifier()))
+}
+
+fn type_segment_function<'a>() -> impl Parser<'a, Spanned<TypeSegment<'a>>> {
+    (
+        spanned(recognize(pair(
+            tag("func"),
+            peek(not(alt((alphanumeric1, tag("_"))))),
+        ))),
+        sp,
+        char('('),
+        separated_list0((sp, char(','), sp), type_),
+        (sp, char(')')),
+    )
+        .map(|(segment, _, _, args, _)| Spanned {
+            value: TypeSegment::Function(args),
+            span: segment.span,
+        })
+}
+
+fn type_segment_identifier<'a>() -> impl Parser<'a, Spanned<TypeSegment<'a>>> {
+    spanned(identifier).map(|segment| Spanned {
+        value: TypeSegment::Name(segment.value),
+        span: segment.span,
+    })
 }
 
 fn indentiation<'a>(nesting: usize) -> impl Parser<'a, ()> {

@@ -264,8 +264,7 @@ dependencies = [
 [[package]]
 name = "qbe"
 version = "4.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7a68eeaf824d0a6cf7acb46ce5015fc90dae1520126b18330957e65117d0107"
+source = "git+https://github.com/unneon/qbe-rs?branch=call-value#1cb25e075dac0187c26e6325cf91cc4b311cf360"
 
 [[package]]
 name = "quote"

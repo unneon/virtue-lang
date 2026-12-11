@@ -48,7 +48,7 @@ pub enum Statement {
     BinaryOperator(Binding, BinaryOperator, Value, Value),
     Call {
         return_: Option<Binding>,
-        function: usize,
+        callee: Value,
         args: Vec<Value>,
     },
     Field(Binding, Binding, usize),
@@ -76,6 +76,7 @@ pub enum Value {
     ConstBool(bool),
     ConstInt(i64),
     Error,
+    Function(usize),
     String(usize),
 }
 
@@ -104,6 +105,7 @@ pub enum Type {
     I64,
     Bool,
     Pointer(Box<Type>),
+    FunctionPointer(Vec<Type>, Box<Type>),
     Struct(usize, Vec<Type>),
     Void,
     TypeVariable(usize),
@@ -129,6 +131,7 @@ impl Program<'_> {
             Type::I64 => 8,
             Type::Bool => 1,
             Type::Pointer(_) => 8,
+            Type::FunctionPointer(..) => 8,
             Type::Struct(struct_id, _) => self.structs[*struct_id]
                 .fields
                 .iter()
@@ -151,6 +154,45 @@ impl Program<'_> {
 impl Function<'_> {
     pub fn should_codegen(&self) -> bool {
         !self.is_extern && self.type_arg_substitutions.is_some() && self.is_used
+    }
+}
+
+impl Statement {
+    pub fn for_each_value(&self, f: &mut impl FnMut(&Value)) {
+        match self {
+            Statement::Alloc(_, value) => f(value),
+            Statement::Assignment(_, value) => f(value),
+            Statement::AssignmentField(_, _, value) => f(value),
+            Statement::AssignmentIndex(_, index, value) => {
+                f(index);
+                f(value);
+            }
+            Statement::BinaryOperator(_, _, left, right) => {
+                f(left);
+                f(right);
+            }
+            Statement::Call { callee, args, .. } => {
+                f(callee);
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Statement::Field(_, _, _) => {}
+            Statement::Index(_, _, index) => f(index),
+            Statement::JumpAlways(_) => {}
+            Statement::JumpConditional { condition, .. } => f(condition),
+            Statement::Return(value) => {
+                if let Some(value) = value {
+                    f(value);
+                }
+            }
+            Statement::Syscall(_, args) => {
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Statement::UnaryOperator(_, _, arg) => f(arg),
+        }
     }
 }
 
@@ -198,6 +240,12 @@ impl Type {
         match self {
             U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | Bool => self.clone(),
             Pointer(inner) => Pointer(Box::new(inner.substitute_types(substitutions))),
+            FunctionPointer(args, ret) => FunctionPointer(
+                args.iter()
+                    .map(|arg| arg.substitute_types(substitutions))
+                    .collect(),
+                Box::new(ret.substitute_types(substitutions)),
+            ),
             Struct(id, args) => Struct(
                 *id,
                 args.iter()
@@ -214,6 +262,10 @@ impl Type {
         use Type::*;
         match self {
             Pointer(inner) => inner.is_fully_substituted(),
+            FunctionPointer(args, ret) => args
+                .iter()
+                .chain(::std::iter::once(ret.as_ref()))
+                .all(Type::is_fully_substituted),
             U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | Bool | Void => true,
             Struct(_, args) => args.iter().all(Type::is_fully_substituted),
             TypeVariable(_) => false,
@@ -225,6 +277,10 @@ impl Type {
         use Type::*;
         match self {
             Pointer(inner) => inner.is_fully_instantiated(),
+            FunctionPointer(args, ret) => args
+                .iter()
+                .chain(::std::iter::once(ret.as_ref()))
+                .all(Type::is_fully_instantiated),
             U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | Bool | Void => true,
             Struct(_, args) => args.is_empty(),
             TypeVariable(_) => true,
@@ -293,6 +349,16 @@ impl std::fmt::Debug for Type {
             Type::I64 => write!(f, "i64")?,
             Type::Bool => write!(f, "bool")?,
             Type::Pointer(inner) => write!(f, "ptr {inner:?}")?,
+            Type::FunctionPointer(args, ret) => {
+                write!(f, "func(")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{arg:?}")?;
+                }
+                write!(f, ") {ret:?}")?;
+            }
             Type::Struct(struct_id, args) => {
                 write!(f, "struct{struct_id}")?;
                 for arg in args {

@@ -1,0 +1,11 @@
+func add_lists(a list t, b list t, t type) list t
+    return a + b
+
+f = add_lists
+
+# error: can't take the address of a generic function
+#  --> test.virtue:4:5
+#    |
+#  4 | f = add_lists
+#    |     ^^^^^^^^^
+#

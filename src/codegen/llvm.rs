@@ -9,7 +9,7 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
-use inkwell::types::{BasicType, BasicTypeEnum, StructType};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType};
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
 use std::num::NonZeroU32;
@@ -110,11 +110,7 @@ impl<'a> State<'a> {
             .collect();
         self.module.add_function(
             self.function_name(f),
-            if f.return_type.is_void() {
-                self.ctx.void_type().fn_type(&args, false)
-            } else {
-                self.convert_type(&f.return_type).fn_type(&args, false)
-            },
+            self.function_type(&args, &f.return_type),
             Some(if f.is_main || f.is_extern {
                 Linkage::External
             } else {
@@ -365,25 +361,37 @@ impl<'a> State<'a> {
                 }
                 Statement::Call {
                     return_,
-                    function: callee_id,
+                    callee,
                     args,
-                    ..
                 } => {
                     let temp = self.temp();
-                    let args: Vec<_> = args
-                        .iter()
-                        .map(|arg_binding| self.load(arg_binding).into())
-                        .collect();
-                    let result = self
-                        .builder
-                        .build_call(
-                            self.module
-                                .get_function(self.vir.functions[*callee_id].name.as_ref())
-                                .unwrap(),
-                            &args,
-                            &temp,
-                        )
-                        .unwrap();
+                    let args: Vec<BasicMetadataValueEnum<'a>> =
+                        args.iter().map(|arg| self.load(arg).into()).collect();
+                    let result = match callee {
+                        Value::Function(function_id) => {
+                            let function = self
+                                .module
+                                .get_function(self.vir.functions[*function_id].name.as_ref())
+                                .unwrap();
+                            self.builder.build_call(function, &args, &temp).unwrap()
+                        }
+                        Value::Binding(binding) => {
+                            let callee_type = function.bindings[binding.id()].clone();
+                            let Type::FunctionPointer(arg_types, return_type) = callee_type else {
+                                unreachable!();
+                            };
+                            let arg_types: Vec<_> = arg_types
+                                .iter()
+                                .map(|arg_type| self.convert_type(arg_type).into())
+                                .collect();
+                            let callee_type = self.function_type(&arg_types, &return_type);
+                            let callee = self.load(callee).into_pointer_value();
+                            self.builder
+                                .build_indirect_call(callee_type, callee, &args, &temp)
+                                .unwrap()
+                        }
+                        _ => unreachable!("invalid call callee {callee:?}"),
+                    };
                     if let Some(return_) = return_ {
                         let result = result.try_as_basic_value().basic().unwrap();
                         self.store(return_, result);
@@ -524,14 +532,12 @@ impl<'a> State<'a> {
                 .try_as_basic_value()
         } else {
             let arg_types = vec![self.ctx.i64_type().into(); args.len()];
-            let func_type = if let Some(return_binding) = return_binding {
-                self.convert_type(
-                    &self.vir.functions[self.current_function].bindings[return_binding.id()],
-                )
-                .fn_type(&arg_types, false)
+            let return_type = if let Some(return_binding) = return_binding {
+                &self.vir.functions[self.current_function].bindings[return_binding.id()]
             } else {
-                self.ctx.void_type().fn_type(&arg_types, false)
+                &Type::Void
             };
+            let func_type = self.function_type(&arg_types, return_type);
             let return_constraint = if return_binding.is_some() { "=r," } else { "" };
             let registers = ["{rax}", "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}"]
                 [..args.len()]
@@ -568,6 +574,16 @@ impl<'a> State<'a> {
                 return self.ctx.i64_type().const_int(*value as u64, true).into();
             }
             Value::Error => unreachable!(),
+            Value::Function(function_id) => {
+                let function = &self.vir.functions[*function_id];
+                return self
+                    .module
+                    .get_function(self.function_name(function))
+                    .unwrap()
+                    .as_global_value()
+                    .as_pointer_value()
+                    .into();
+            }
             Value::String(string_id) => {
                 let temp = self.temp();
                 return self
@@ -610,6 +626,15 @@ impl<'a> State<'a> {
             Value::ConstBool(_) => Type::Bool,
             Value::ConstInt(_) => Type::I64,
             Value::Error => unreachable!(),
+            Value::Function(function_id) => {
+                let function = &self.vir.functions[*function_id];
+                let arg_types: Vec<Type> = function
+                    .value_args
+                    .iter()
+                    .map(|arg| function.bindings[arg.binding.id()].clone())
+                    .collect();
+                Type::FunctionPointer(arg_types, Box::new(function.return_type.clone()))
+            }
             Value::String(_) => Type::I8.pointer(),
         }
     }
@@ -626,10 +651,23 @@ impl<'a> State<'a> {
             Type::I64 => self.ctx.i64_type().into(),
             Type::Bool => self.ctx.i8_type().into(),
             Type::Pointer(_) => self.ctx.ptr_type(AddressSpace::default()).into(),
+            Type::FunctionPointer(..) => self.ctx.ptr_type(AddressSpace::default()).into(),
             Type::Struct(id, _) => self.struct_types[id].into(),
             Type::Void => unreachable!(),
             Type::TypeVariable(_) => unreachable!(),
             Type::Error => unreachable!(),
+        }
+    }
+
+    fn function_type(
+        &self,
+        args: &[BasicMetadataTypeEnum<'a>],
+        return_type: &Type,
+    ) -> FunctionType<'a> {
+        if return_type.is_void() {
+            self.ctx.void_type().fn_type(args, false)
+        } else {
+            self.convert_type(return_type).fn_type(args, false)
         }
     }
 }

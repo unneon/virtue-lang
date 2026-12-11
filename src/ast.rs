@@ -78,7 +78,21 @@ pub struct Struct<'a> {
 
 #[derive(Clone, Debug)]
 pub struct Type<'a> {
-    pub segments: Vec<Spanned<&'a str>>,
+    pub segments: Vec<Spanned<TypeSegment<'a>>>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeSegment<'a> {
+    Name(&'a str),
+    Function(Vec<Type<'a>>),
+}
+
+impl<'a> Type<'a> {
+    pub fn named(name: &'a str) -> Type<'a> {
+        Type {
+            segments: vec![Spanned::fake(TypeSegment::Name(name))],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +163,7 @@ pub enum FormatSegment<'a> {
 
 impl Type<'_> {
     pub fn is_type(&self) -> bool {
-        self.segments.len() == 1 && self.segments[0].value == "type"
+        self.segments.len() == 1 && matches!(self.segments[0].value, TypeSegment::Name("type"))
     }
 }
 

@@ -1,0 +1,15 @@
+func add(a i64, b i64) i64
+    return a + b
+
+func subtract(a i64, b i64) i64
+    return a - b
+
+func debug(a i64, b i64, f func(i64, i64) i64)
+    c = f(a, b)
+    print "f({a}, {b}) = {c}"
+
+debug(2, 2, add)
+debug(2, 2, subtract)
+
+# f(2, 2) = 4
+# f(2, 2) = 0

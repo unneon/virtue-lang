@@ -30,8 +30,10 @@ impl State<'_> {
             if struct_.should_codegen() {
                 self.write(format!("struct struct{struct_id} {{"));
                 for (field_id, field_type) in struct_.fields.iter().enumerate() {
-                    let field_type = convert_type(field_type);
-                    self.write(format!("    {field_type} _{field_id};"));
+                    self.write(format!(
+                        "    {};",
+                        convert_type_declaration(field_type, &format!("_{field_id}"))
+                    ));
                 }
                 self.write("};");
             }
@@ -77,8 +79,10 @@ impl State<'_> {
         self.write(format!("{signature} {{"));
         for (binding_id, type_) in function.bindings.iter().enumerate() {
             if binding_id >= function.value_args.len() && !type_.is_void() {
-                let type_ = convert_type(type_);
-                self.write(format!("    {type_} _{binding_id};"));
+                self.write(format!(
+                    "    {};",
+                    convert_type_declaration(type_, &format!("_{binding_id}"))
+                ));
             }
         }
         for block_id in 0..function.blocks.len() {
@@ -99,7 +103,7 @@ impl State<'_> {
         match statement {
             Statement::Alloc(pointer, length) => {
                 let pointer_id = pointer.id();
-                let length = convert_value(length);
+                let length = convert_value(length, self.vir);
                 match self.target {
                     Target::X8664LinuxSyscall => {
                         let size = self.make_temporary();
@@ -118,25 +122,25 @@ impl State<'_> {
             Statement::Assignment(left, right) => {
                 if !self.vir.functions[self.current_function].bindings[left.id()].is_void() {
                     let left_id = left.id();
-                    let right = convert_value(right);
+                    let right = convert_value(right, self.vir);
                     self.write(format!("    _{left_id} = {right};"));
                 }
             }
             Statement::AssignmentField(object, field, value) => {
                 let object_id = object.id();
-                let value = convert_value(value);
+                let value = convert_value(value, self.vir);
                 self.write(format!("    _{object_id}._{field} = {value};"));
             }
             Statement::AssignmentIndex(list, index, value) => {
                 let list_id = list.id();
-                let index = convert_value(index);
-                let value = convert_value(value);
+                let index = convert_value(index, self.vir);
+                let value = convert_value(value, self.vir);
                 self.write(format!("    _{list_id}[{index}] = {value};"));
             }
             Statement::BinaryOperator(result, op, left, right) => {
                 let result_id = result.id();
-                let left = convert_value(left);
-                let right = convert_value(right);
+                let left = convert_value(left, self.vir);
+                let right = convert_value(right, self.vir);
                 let op = match op {
                     BinaryOperator::Add => "+",
                     BinaryOperator::Subtract => "-",
@@ -161,7 +165,7 @@ impl State<'_> {
             }
             Statement::Call {
                 return_: result,
-                function,
+                callee,
                 args,
             } => {
                 let result_assignment = if let Some(result) = result {
@@ -170,16 +174,16 @@ impl State<'_> {
                 } else {
                     String::new()
                 };
-                let callee_name = self.vir.functions[*function].name.as_ref();
+                let callee = convert_value(callee, self.vir);
                 let mut c_args = String::new();
                 for (arg_index, arg) in args.iter().enumerate() {
                     if arg_index > 0 {
                         c_args += ", ";
                     }
-                    let arg = convert_value(arg);
+                    let arg = convert_value(arg, self.vir);
                     c_args += &arg.to_string();
                 }
-                self.write(format!("    {result_assignment}{callee_name}({c_args});"));
+                self.write(format!("    {result_assignment}{callee}({c_args});"));
             }
             Statement::Field(result, object, field) => {
                 let result_id = result.id();
@@ -189,7 +193,7 @@ impl State<'_> {
             Statement::Index(result, list, index) => {
                 let result_id = result.id();
                 let list_id = list.id();
-                let index = convert_value(index);
+                let index = convert_value(index, self.vir);
                 self.write(format!("    _{result_id} = _{list_id}[{index}];"));
             }
             Statement::JumpAlways(target_block) => {
@@ -200,7 +204,7 @@ impl State<'_> {
                 true_block,
                 false_block,
             } => {
-                let condition = convert_value(condition);
+                let condition = convert_value(condition, self.vir);
                 self.write(format!("    if ({condition}) goto b{true_block};"));
                 self.write(format!("    else goto b{false_block};"));
             }
@@ -209,7 +213,7 @@ impl State<'_> {
                     || self.target == Target::X8664LinuxGlibc
                 {
                     if let Some(value) = value {
-                        let value = convert_value(value);
+                        let value = convert_value(value, self.vir);
                         self.write(format!("    return {value};"));
                     } else {
                         self.write("    return;");
@@ -225,13 +229,16 @@ impl State<'_> {
                 }
                 Target::X8664LinuxGlibc => {
                     let result_id = result.id();
-                    let args: Vec<_> = args.iter().map(convert_value).collect();
+                    let args: Vec<_> = args
+                        .iter()
+                        .map(|arg| convert_value(arg, self.vir))
+                        .collect();
                     self.write(format!("    _{result_id} = syscall({});", args.join(", ")));
                 }
             },
             Statement::UnaryOperator(result, op, arg) => {
                 let result_id = result.id();
-                let arg = convert_value(arg);
+                let arg = convert_value(arg, self.vir);
                 let op = match op {
                     UnaryOperator::Negate => "-",
                     UnaryOperator::BitNot => "~",
@@ -243,7 +250,6 @@ impl State<'_> {
     }
 
     fn function_signature(&self, function: &Function) -> String {
-        let return_type = convert_type(&function.return_type);
         let name = if function.is_main && self.target == Target::X8664LinuxGlibc {
             "main"
         } else {
@@ -257,10 +263,9 @@ impl State<'_> {
             if arg_index > 0 {
                 args += ", ";
             }
-            let arg_type = convert_type(arg_binding);
-            args += &format!("{arg_type} _{arg_index}");
+            args += &convert_type_declaration(arg_binding, &format!("_{arg_index}"));
         }
-        format!("{return_type} {name}({args})")
+        convert_type_declaration(&function.return_type, &format!("{name}({args})"))
     }
 
     fn malloc(&mut self, list: &Binding, size: Value) {
@@ -332,19 +337,37 @@ impl From<vir::Value> for Value {
             vir::Value::Binding(binding) => Value::Binding(binding),
             vir::Value::ConstBool(value) => Value::Const(value as i64),
             vir::Value::ConstInt(value) => Value::Const(value),
-            vir::Value::Error => unreachable!(),
+            vir::Value::Error | vir::Value::Function(_) => unreachable!(),
             vir::Value::String(string_id) => Value::String(string_id),
         }
     }
 }
 
-fn convert_value(value: &vir::Value) -> String {
+fn convert_value(value: &vir::Value, vir: &vir::Program) -> String {
     match value {
         vir::Value::Binding(binding) => format!("_{}", binding.id()),
         vir::Value::ConstBool(value) => (*value as i64).to_string(),
         vir::Value::ConstInt(value) => value.to_string(),
         vir::Value::Error => unreachable!(),
+        vir::Value::Function(function_id) => vir.functions[*function_id].name.to_string(),
         vir::Value::String(string_id) => format!("str{string_id}"),
+    }
+}
+
+fn convert_type_declaration(type_: &Type, name: &str) -> String {
+    match type_ {
+        Type::FunctionPointer(args, ret) => {
+            let args: Vec<String> = args.iter().map(convert_type).collect();
+            format!("{} (*{name})({})", convert_type(ret), args.join(", "))
+        }
+        Type::Pointer(inner) => match &**inner {
+            Type::FunctionPointer(args, ret) => {
+                let args: Vec<String> = args.iter().map(convert_type).collect();
+                format!("{} (*(*{name}))({})", convert_type(ret), args.join(", "))
+            }
+            _ => format!("{} {name}", convert_type(type_)),
+        },
+        _ => format!("{} {name}", convert_type(type_)),
     }
 }
 
@@ -360,6 +383,10 @@ fn convert_type(type_: &Type) -> String {
         Type::I64 => "int64_t".to_owned(),
         Type::Bool => "unsigned char".to_owned(),
         Type::Pointer(inner) => format!("{}*", convert_type(inner)),
+        Type::FunctionPointer(args, ret) => {
+            let args: Vec<String> = args.iter().map(convert_type).collect();
+            format!("{} (*)({})", convert_type(ret), args.join(", "))
+        }
         Type::Struct(name, _) => format!("struct struct{name}"),
         Type::Void => "void".to_owned(),
         Type::TypeVariable(_) => unreachable!(),

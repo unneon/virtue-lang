@@ -336,7 +336,7 @@ impl<'a> State<'a> {
                                 let length = Value::ConstInt(self.string_len(string_id) as i64);
                                 self.add_statement(vir::Statement::Call {
                                     return_: None,
-                                    function,
+                                    callee: Value::Function(function),
                                     args: vec![pointer, length],
                                 });
                             }
@@ -357,7 +357,7 @@ impl<'a> State<'a> {
                                 let function = self.function_map[function_name];
                                 self.add_statement(vir::Statement::Call {
                                     return_: None,
-                                    function,
+                                    callee: Value::Function(function),
                                     args: vec![var.into()],
                                 });
                             }
@@ -366,7 +366,7 @@ impl<'a> State<'a> {
                     let newline_string_id = self.make_string(&["\n"]);
                     self.add_statement(vir::Statement::Call {
                         return_: None,
-                        function: self.function_map["virtue_print_raw"],
+                        callee: Value::Function(self.function_map["virtue_print_raw"]),
                         args: vec![Value::String(newline_string_id), Value::ConstInt(1)],
                     });
                 }
@@ -428,7 +428,7 @@ impl<'a> State<'a> {
                         let binding = self.make_temporary(STRING);
                         self.add_statement(vir::Statement::Call {
                             return_: Some(binding),
-                            function: self.function_map["virtue_add_str"],
+                            callee: Value::Function(self.function_map["virtue_add_str"]),
                             args: vec![left, right],
                         });
                         return binding.into();
@@ -446,7 +446,7 @@ impl<'a> State<'a> {
                             );
                             self.add_statement(vir::Statement::Call {
                                 return_: Some(binding),
-                                function,
+                                callee: Value::Function(function),
                                 args: vec![left, right],
                             });
                         }
@@ -531,8 +531,12 @@ impl<'a> State<'a> {
                     let ast::Expression::Variable(element_type_name) = *args_ast[1] else {
                         todo!()
                     };
-                    let element_type_segments = ::std::slice::from_ref(&element_type_name);
-                    let element_type = self.resolve_ast_type_segments(element_type_segments);
+                    let element_type_segment = Spanned {
+                        value: ast::TypeSegment::Name(element_type_name.value),
+                        span: element_type_name.span,
+                    };
+                    let element_type = self
+                        .resolve_ast_type_segments(::std::slice::from_ref(&element_type_segment));
                     let pointer = self.make_temporary(element_type.pointer());
                     self.add_statement(vir::Statement::Alloc(pointer, count));
                     return pointer.into();
@@ -548,73 +552,23 @@ impl<'a> State<'a> {
                     return binding.into();
                 }
 
-                let Ok(callee_id) = self.function_by_name(*callee_name) else {
-                    return Value::Error;
-                };
-
-                let mut value_args = Vec::new();
-                let mut type_substitutions = Vec::new();
-                for (arg_index, arg_ast) in (*args_ast).iter().enumerate() {
-                    match self.functions[callee_id].all_args.get(arg_index) {
-                        Some(vir::AnyArg::Value) => {
-                            value_args.push(self.process_expression(arg_ast));
-                        }
-                        Some(vir::AnyArg::Type) => {
-                            let ast::Expression::Variable(type_arg_name) = &**arg_ast else {
-                                todo!()
-                            };
-                            let type_arg_segments = ::std::slice::from_ref(type_arg_name);
-                            let type_arg = self.resolve_ast_type_segments(type_arg_segments);
-                            type_substitutions.push(type_arg);
-                        }
-                        None => value_args.push(self.process_expression(arg_ast)),
-                    }
-                }
-
-                let callee = &self.functions[callee_id];
-                self.check_argument_count(callee.value_args.len(), value_args.len(), args_ast.span);
-
-                let callee = &self.functions[callee_id];
-                if callee.value_args.len() == value_args.len() {
-                    for (arg_index, caller_arg_binding) in value_args.iter().enumerate() {
-                        let caller_arg_type = self.value_type(*caller_arg_binding);
-                        let callee = &self.functions[callee_id];
-                        let callee_arg = callee.value_args[arg_index].binding;
-                        let callee_arg_type =
-                            callee.bindings[callee_arg.id()].substitute_types(&type_substitutions);
-                        let callee_arg_type = self.resolve_type(callee_arg_type);
-                        self.check_type_compatible(
-                            &callee_arg_type,
-                            &caller_arg_type,
-                            args_ast[arg_index].span,
-                        );
-                    }
-                }
-
-                let callee_id = if !type_substitutions.is_empty()
-                    && type_substitutions
-                        .iter()
-                        .all(|type_| type_.is_fully_substituted())
+                if let Some(callee_binding) = self
+                    .current_function()
+                    .binding_map
+                    .get(**callee_name)
+                    .copied()
+                    && let Type::FunctionPointer(arg_types, return_type) =
+                        self.binding_type(callee_binding)
                 {
-                    self.generic_request(callee_id, type_substitutions.clone())
-                } else {
-                    callee_id
-                };
+                    return self.process_indirect_call(
+                        callee_binding,
+                        arg_types,
+                        *return_type,
+                        args_ast,
+                    );
+                }
 
-                let callee_return_type = self.functions[callee_id].return_type.clone();
-                let callee_return_is_void = callee_return_type.is_void();
-                let binding = self.make_temporary(callee_return_type);
-                let call_binding = if !callee_return_is_void {
-                    Some(binding)
-                } else {
-                    None
-                };
-                self.add_statement(vir::Statement::Call {
-                    return_: call_binding,
-                    function: callee_id,
-                    args: value_args,
-                });
-                binding.into()
+                self.process_call(*callee_name, args_ast)
             }
             ast::Expression::CallMethod(object_expr, _method_name, _args_ast) => {
                 let object_binding = self.process_expression(object_expr);
@@ -803,11 +757,139 @@ impl<'a> State<'a> {
                 self.add_statement(vir::Statement::UnaryOperator(binding, *op, arg));
                 binding.into()
             }
-            ast::Expression::Variable(variable) => match self.variable_binding(*variable) {
-                Ok(binding) => binding.into(),
-                Err(()) => Value::Error,
-            },
+            ast::Expression::Variable(variable) => {
+                if !self
+                    .current_function()
+                    .binding_map
+                    .contains_key(variable.value)
+                    && !self.struct_map.contains_key(variable.value)
+                    && let Some(&function_id) = self.function_map.get(variable.value)
+                {
+                    if !self.functions[function_id].type_arg_map.is_empty() {
+                        self.errors.push(Error {
+                            message: "can't take the address of a generic function",
+                            note: String::new(),
+                            note_span: variable.span,
+                        });
+                        return Value::Error;
+                    }
+                    return Value::Function(function_id);
+                }
+                match self.variable_binding(*variable) {
+                    Ok(binding) => binding.into(),
+                    Err(()) => Value::Error,
+                }
+            }
         }
+    }
+
+    fn process_call(
+        &mut self,
+        callee_name: Spanned<&'a str>,
+        args_ast: &'a Spanned<Vec<Spanned<ast::Expression<'a>>>>,
+    ) -> Value {
+        let Ok(callee_id) = self.function_by_name(callee_name) else {
+            return Value::Error;
+        };
+
+        let mut value_args = Vec::new();
+        let mut type_substitutions = Vec::new();
+        for (arg_index, arg_ast) in (*args_ast).iter().enumerate() {
+            match self.functions[callee_id].all_args.get(arg_index) {
+                Some(vir::AnyArg::Value) => {
+                    value_args.push(self.process_expression(arg_ast));
+                }
+                Some(vir::AnyArg::Type) => {
+                    let ast::Expression::Variable(type_arg_name) = &**arg_ast else {
+                        todo!()
+                    };
+                    let type_arg_segment = Spanned {
+                        value: ast::TypeSegment::Name(type_arg_name.value),
+                        span: type_arg_name.span,
+                    };
+                    let type_arg =
+                        self.resolve_ast_type_segments(::std::slice::from_ref(&type_arg_segment));
+                    type_substitutions.push(type_arg);
+                }
+                None => value_args.push(self.process_expression(arg_ast)),
+            }
+        }
+
+        let callee = &self.functions[callee_id];
+        self.check_argument_count(callee.value_args.len(), value_args.len(), args_ast.span);
+
+        let callee = &self.functions[callee_id];
+        if callee.value_args.len() == value_args.len() {
+            for (arg_index, caller_arg_binding) in value_args.iter().enumerate() {
+                let caller_arg_type = self.value_type(*caller_arg_binding);
+                let callee = &self.functions[callee_id];
+                let callee_arg = callee.value_args[arg_index].binding;
+                let callee_arg_type =
+                    callee.bindings[callee_arg.id()].substitute_types(&type_substitutions);
+                let callee_arg_type = self.resolve_type(callee_arg_type);
+                self.check_type_compatible(
+                    &callee_arg_type,
+                    &caller_arg_type,
+                    args_ast[arg_index].span,
+                );
+            }
+        }
+
+        let callee_id = if !type_substitutions.is_empty()
+            && type_substitutions
+                .iter()
+                .all(|type_| type_.is_fully_substituted())
+        {
+            self.generic_request(callee_id, type_substitutions.clone())
+        } else {
+            callee_id
+        };
+
+        let callee_return_type = self.functions[callee_id].return_type.clone();
+        let callee_return_is_void = callee_return_type.is_void();
+        let binding = self.make_temporary(callee_return_type);
+        let call_binding = if !callee_return_is_void {
+            Some(binding)
+        } else {
+            None
+        };
+        self.add_statement(vir::Statement::Call {
+            return_: call_binding,
+            callee: Value::Function(callee_id),
+            args: value_args,
+        });
+        binding.into()
+    }
+
+    fn process_indirect_call(
+        &mut self,
+        callee: Binding,
+        arg_types: Vec<vir::Type>,
+        return_type: vir::Type,
+        args_ast: &'a Spanned<Vec<Spanned<ast::Expression<'a>>>>,
+    ) -> Value {
+        self.check_argument_count(arg_types.len(), args_ast.len(), args_ast.span);
+        let mut value_args = Vec::new();
+        for (arg_index, arg_ast) in args_ast.iter().enumerate() {
+            let arg = self.process_expression(arg_ast);
+            if let Some(expected_arg_type) = arg_types.get(arg_index) {
+                let expected_arg_type = self.resolve_type(expected_arg_type.clone());
+                self.check_type_compatible(&expected_arg_type, &self.value_type(arg), arg_ast.span);
+            }
+            value_args.push(arg);
+        }
+        let binding = self.make_temporary(return_type.clone());
+        let call_binding = if return_type.is_void() {
+            None
+        } else {
+            Some(binding)
+        };
+        self.add_statement(vir::Statement::Call {
+            return_: call_binding,
+            callee: callee.into(),
+            args: value_args,
+        });
+        binding.into()
     }
 
     fn process_assignment(&mut self, dest: &'a ast::Expression<'a>, src: Spanned<Value>) {
@@ -893,12 +975,17 @@ impl<'a> State<'a> {
         }
         for block_id in 0..self.functions[function_id].blocks.len() {
             for statement_id in 0..self.functions[function_id].blocks[block_id].len() {
-                if let vir::Statement::Call {
-                    function: callee, ..
-                } = self.functions[function_id].blocks[block_id][statement_id]
-                    && !self.functions[callee].is_used
-                {
-                    self.compute_used_walk_function(callee);
+                let statement = &self.functions[function_id].blocks[block_id][statement_id];
+                let mut callees: Vec<usize> = Vec::new();
+                statement.for_each_value(&mut |value| {
+                    if let vir::Value::Function(function_id) = value {
+                        callees.push(*function_id);
+                    }
+                });
+                for callee in callees {
+                    if !self.functions[callee].is_used {
+                        self.compute_used_walk_function(callee);
+                    }
                 }
             }
         }
@@ -954,7 +1041,7 @@ impl<'a> State<'a> {
         self.resolve_type(type_)
     }
 
-    fn resolve_ast_type_segments(&mut self, type_: &[Spanned<&'a str>]) -> vir::Type {
+    fn resolve_ast_type_segments(&mut self, type_: &[Spanned<ast::TypeSegment<'a>>]) -> vir::Type {
         let type_ = self.convert_type_segments(type_, TypeArgContext::CurrentFunction);
         self.resolve_type(type_)
     }
@@ -973,6 +1060,12 @@ impl<'a> State<'a> {
         match &type_ {
             U8 | U16 | U32 | U64 | I8 | I16 | I32 | I64 | Bool | Void | Error => type_.clone(),
             Pointer(inner) => Pointer(Box::new(self.instantiate_type((**inner).clone()))),
+            FunctionPointer(args, ret) => FunctionPointer(
+                args.iter()
+                    .map(|arg| self.instantiate_type(arg.clone()))
+                    .collect(),
+                Box::new(self.instantiate_type((**ret).clone())),
+            ),
             Struct(struct_id, args) if !args.is_empty() && type_.is_fully_substituted() => {
                 let args = args
                     .iter()
@@ -1159,7 +1252,7 @@ impl<'a> State<'a> {
 
     fn convert_type_segments<'b>(
         &mut self,
-        type_: &[Spanned<&'a str>],
+        type_: &[Spanned<ast::TypeSegment<'a>>],
         ctx: impl Into<TypeArgContext<'b>>,
     ) -> vir::Type {
         self.convert_type_impl(type_, ctx.into()).0
@@ -1167,31 +1260,60 @@ impl<'a> State<'a> {
 
     fn convert_type_impl<'b>(
         &mut self,
-        segments: &'b [Spanned<&'a str>],
+        segments: &'b [Spanned<ast::TypeSegment<'a>>],
         ctx: TypeArgContext,
-    ) -> (vir::Type, &'b [Spanned<&'a str>]) {
+    ) -> (vir::Type, &'b [Spanned<ast::TypeSegment<'a>>]) {
         let (head, tail) = segments.split_first().unwrap();
-        match (**head, tail) {
-            ("u8", []) => return (Type::I8, &[]),
-            ("u16", []) => return (Type::I16, &[]),
-            ("u32", []) => return (Type::I32, &[]),
-            ("u64", []) => return (Type::I64, &[]),
-            ("i8", []) => return (Type::I8, &[]),
-            ("i16", []) => return (Type::I16, &[]),
-            ("i32", []) => return (Type::I32, &[]),
-            ("i64", []) => return (Type::I64, &[]),
-            ("bool", []) => return (Type::Bool, &[]),
-            ("ptr", tail) => {
-                let (inner, tail) = self.convert_type_impl(tail, ctx);
-                return (vir::Type::Pointer(Box::new(inner)), tail);
+        match &head.value {
+            ast::TypeSegment::Function(arg_types) => {
+                let arg_types: Vec<vir::Type> = arg_types
+                    .iter()
+                    .map(|arg_type| self.convert_type(arg_type, ctx))
+                    .collect();
+                let (return_type, tail) = if tail.is_empty() {
+                    (vir::Type::Void, tail)
+                } else {
+                    self.convert_type_impl(tail, ctx)
+                };
+                return (
+                    self.instantiate_type(vir::Type::FunctionPointer(
+                        arg_types,
+                        Box::new(return_type),
+                    )),
+                    tail,
+                );
             }
-            _ => {}
+            ast::TypeSegment::Name(name) => match (*name, tail) {
+                ("u8", []) => return (Type::I8, &[]),
+                ("u16", []) => return (Type::I16, &[]),
+                ("u32", []) => return (Type::I32, &[]),
+                ("u64", []) => return (Type::I64, &[]),
+                ("i8", []) => return (Type::I8, &[]),
+                ("i16", []) => return (Type::I16, &[]),
+                ("i32", []) => return (Type::I32, &[]),
+                ("i64", []) => return (Type::I64, &[]),
+                ("bool", []) => return (Type::Bool, &[]),
+                ("ptr", tail) => {
+                    let (inner, tail) = self.convert_type_impl(tail, ctx);
+                    return (vir::Type::Pointer(Box::new(inner)), tail);
+                }
+                _ => {}
+            },
         }
-        if let Some(&_function_id) = self.function_map.get(**head) {
+        let ast::TypeSegment::Name(name) = &head.value else {
+            todo!("function pointer type in non-head position")
+        };
+        if self.function_map.contains_key(name) {
             let (type_, tail) = self.convert_type_impl(tail, ctx);
             return (type_, tail);
         }
-        let mut type_ = self.struct_by_name(*head, ctx);
+        let mut type_ = self.struct_by_name(
+            Spanned {
+                value: name,
+                span: head.span,
+            },
+            ctx,
+        );
         if let vir::Type::Struct(struct_id, struct_args) = &mut type_ {
             let mut tail = tail;
             for _ in 0..self.structs[*struct_id].type_arg_map.len() {
@@ -1217,6 +1339,15 @@ impl<'a> State<'a> {
             Value::ConstBool(_) => Type::Bool,
             Value::ConstInt(_) => Type::I64,
             Value::Error => Type::Error,
+            Value::Function(function_id) => {
+                let function = &self.functions[function_id];
+                let arg_types: Vec<vir::Type> = function
+                    .value_args
+                    .iter()
+                    .map(|arg| function.bindings[arg.binding.id()].clone())
+                    .collect();
+                Type::FunctionPointer(arg_types, Box::new(function.return_type.clone()))
+            }
             Value::String(_) => STRING,
         }
     }
@@ -1316,6 +1447,10 @@ impl<'a> State<'a> {
             vir::Type::I64 => "i64".to_owned(),
             vir::Type::Bool => "bool".to_owned(),
             vir::Type::Pointer(inner) => format!("ptr {}", self.format_type(inner)),
+            vir::Type::FunctionPointer(args, ret) => {
+                let args: Vec<String> = args.iter().map(|arg| self.format_type(arg)).collect();
+                format!("func({}) {}", args.join(", "), self.format_type(ret))
+            }
             vir::Type::Struct(struct_id, args) => {
                 let struct_ = &self.structs[*struct_id];
                 let (name, args) = if let Some(instantiation_info) = &struct_.instantiation_info {

@@ -29,14 +29,14 @@ impl<'a> State<'a> {
                 Statement::Alloc(pointer, count) => {
                     let element_type = self.vir_func.bindings[pointer.id()].dereference();
                     let size = self.temp(Instr::Mul(
-                        count.into(),
+                        self.value(count),
                         Value::Const(self.vir.byte_size(&element_type) as u64),
                     ));
                     match self.target {
                         Target::X8664LinuxSyscall => self.assign(
                             pointer,
                             Instr::Call(
-                                "syscall".to_owned(),
+                                Value::Global("syscall".to_owned()),
                                 vec![
                                     (Long, Value::Const(9)),
                                     (Long, Value::Const(0)),
@@ -51,7 +51,11 @@ impl<'a> State<'a> {
                         ),
                         Target::X8664LinuxGlibc => self.assign(
                             pointer,
-                            Instr::Call("malloc".to_owned(), vec![(Long, size)], None),
+                            Instr::Call(
+                                Value::Global("malloc".to_owned()),
+                                vec![(Long, size)],
+                                None,
+                            ),
                         ),
                     }
                 }
@@ -59,9 +63,13 @@ impl<'a> State<'a> {
                     let right_type = self.value_type(right);
                     if right_type.is_struct() {
                         let byte_size = self.vir.byte_size(&right_type);
-                        self.execute(Instr::Blit(right.into(), left.into(), byte_size as u64));
+                        self.execute(Instr::Blit(
+                            self.value(right),
+                            left.into(),
+                            byte_size as u64,
+                        ));
                     } else {
-                        self.assign(left, Instr::Copy(right.into()));
+                        self.assign(left, Instr::Copy(self.value(right)));
                     }
                 }
                 Statement::AssignmentField(struct_, field, value) => {
@@ -78,15 +86,15 @@ impl<'a> State<'a> {
                 Statement::AssignmentIndex(list, index, right) => {
                     let element_type = self.vir_func.bindings[list.id()].dereference();
                     let offset = self.temp(Instr::Mul(
-                        index.into(),
+                        self.value(index),
                         Value::Const(self.vir.byte_size(&element_type) as u64),
                     ));
                     let pointer = self.temp(Instr::Add(list.into(), offset));
                     self.store(pointer, right, &element_type);
                 }
                 Statement::BinaryOperator(result, op, left, right) => {
-                    let left = left.into();
-                    let right = right.into();
+                    let left = self.value(left);
+                    let right = self.value(right);
                     let instr = match op {
                         BinaryOperator::Add => Instr::Add(left, right),
                         BinaryOperator::Subtract => Instr::Sub(left, right),
@@ -111,15 +119,20 @@ impl<'a> State<'a> {
                 }
                 Statement::Call {
                     return_: result,
-                    function,
+                    callee,
                     args,
                 } => {
-                    let function_name = self.vir.functions[*function].name.as_ref();
+                    let callee = self.value(callee);
                     let args = args
                         .iter()
-                        .map(|arg| (abi_type(&self.value_type(arg), self.aggregates), arg.into()))
+                        .map(|arg| {
+                            (
+                                abi_type(&self.value_type(arg), self.aggregates),
+                                self.value(arg),
+                            )
+                        })
                         .collect();
-                    let instr = Instr::Call(function_name.to_string(), args, None);
+                    let instr = Instr::Call(callee, args, None);
                     if let Some(result) = result {
                         let right_type = &self.vir_func.bindings[result.id()];
                         if right_type.is_struct() {
@@ -157,7 +170,7 @@ impl<'a> State<'a> {
                 Statement::Index(element, list, index) => {
                     let element_type = self.vir_func.bindings[list.id()].dereference();
                     let offset = self.temp(Instr::Mul(
-                        index.into(),
+                        self.value(index),
                         Value::Const(self.vir.byte_size(&element_type) as u64),
                     ));
                     let pointer = self.temp(Instr::Add(list.into(), offset));
@@ -173,7 +186,7 @@ impl<'a> State<'a> {
                     false_block,
                 } => {
                     self.execute(Instr::Jnz(
-                        condition.into(),
+                        self.value(condition),
                         format!("_{true_block}"),
                         format!("_{false_block}"),
                     ));
@@ -181,11 +194,14 @@ impl<'a> State<'a> {
                 }
                 Statement::Return(result) => {
                     if !self.vir_func.is_main || self.target == Target::X8664LinuxGlibc {
-                        self.execute(Instr::Ret(result.as_ref().map(From::from)));
+                        self.execute(Instr::Ret(result.as_ref().map(|value| self.value(value))));
                     } else {
                         self.execute(Instr::Call(
-                            "syscall".to_owned(),
-                            vec![(Long, Value::Const(60)), (Long, (&result.unwrap()).into())],
+                            Value::Global("syscall".to_owned()),
+                            vec![
+                                (Long, Value::Const(60)),
+                                (Long, self.value(result.as_ref().unwrap())),
+                            ],
                             None,
                         ));
                         self.execute(Instr::Hlt);
@@ -195,17 +211,22 @@ impl<'a> State<'a> {
                 Statement::Syscall(result, args) => {
                     let args = args
                         .iter()
-                        .map(|arg| (extended_type(&self.value_type(arg)), arg.into()))
+                        .map(|arg| (extended_type(&self.value_type(arg)), self.value(arg)))
                         .collect();
-                    self.assign(result, Instr::Call("syscall".to_owned(), args, None));
+                    self.assign(
+                        result,
+                        Instr::Call(Value::Global("syscall".to_owned()), args, None),
+                    );
                 }
                 Statement::UnaryOperator(result, op, arg) => {
                     self.assign(
                         result,
                         match op {
-                            UnaryOperator::Negate => Instr::Sub(Value::Const(0), arg.into()),
-                            UnaryOperator::BitNot => Instr::Xor(arg.into(), Value::Const(u64::MAX)),
-                            UnaryOperator::LogicNot => Instr::Xor(arg.into(), Value::Const(1)),
+                            UnaryOperator::Negate => Instr::Sub(Value::Const(0), self.value(arg)),
+                            UnaryOperator::BitNot => {
+                                Instr::Xor(self.value(arg), Value::Const(u64::MAX))
+                            }
+                            UnaryOperator::LogicNot => Instr::Xor(self.value(arg), Value::Const(1)),
                         },
                     );
                 }
@@ -216,9 +237,13 @@ impl<'a> State<'a> {
     fn store(&mut self, pointer: Value, value: &vir::Value, type_: &Type) {
         if type_.is_struct() {
             let byte_size = self.vir.byte_size(type_);
-            self.execute(Instr::Blit(value.into(), pointer, byte_size as u64));
+            self.execute(Instr::Blit(self.value(value), pointer, byte_size as u64));
         } else {
-            self.execute(Instr::Store(extended_type(type_), pointer, value.into()))
+            self.execute(Instr::Store(
+                extended_type(type_),
+                pointer,
+                self.value(value),
+            ))
         }
     }
 
@@ -253,12 +278,34 @@ impl<'a> State<'a> {
         Value::Temporary(format!("tmp_{temp_id}"))
     }
 
+    fn value(&self, value: &vir::Value) -> Value {
+        match value {
+            vir::Value::Binding(binding) => binding.into(),
+            vir::Value::ConstBool(value) => Value::Const(*value as u64),
+            vir::Value::ConstInt(value) => Value::Const(*value as u64),
+            vir::Value::Function(function_id) => {
+                Value::Global(self.vir.functions[*function_id].name.to_string())
+            }
+            vir::Value::Error => unreachable!(),
+            vir::Value::String(string_id) => Value::Global(format!("string_{string_id}")),
+        }
+    }
+
     fn value_type(&self, value: &vir::Value) -> Type {
         match value {
             vir::Value::Binding(binding) => self.vir_func.bindings[binding.id()].clone(),
             vir::Value::ConstBool(_) => Type::Bool,
             vir::Value::ConstInt(_) => Type::I64,
             vir::Value::Error => unreachable!(),
+            vir::Value::Function(function_id) => {
+                let function = &self.vir.functions[*function_id];
+                let arg_types: Vec<Type> = function
+                    .value_args
+                    .iter()
+                    .map(|arg| function.bindings[arg.binding.id()].clone())
+                    .collect();
+                Type::FunctionPointer(arg_types, Box::new(function.return_type.clone()))
+            }
             vir::Value::String(_) => Type::I8.pointer(),
         }
     }
@@ -267,18 +314,6 @@ impl<'a> State<'a> {
 impl From<&Binding> for Value {
     fn from(value: &Binding) -> Value {
         Value::Temporary(format!("_{}", value.id()))
-    }
-}
-
-impl From<&vir::Value> for Value {
-    fn from(value: &vir::Value) -> Value {
-        match value {
-            vir::Value::Binding(binding) => binding.into(),
-            vir::Value::ConstBool(value) => Value::Const(*value as u64),
-            vir::Value::ConstInt(value) => Value::Const(*value as u64),
-            vir::Value::Error => unreachable!(),
-            vir::Value::String(string_id) => Value::Global(format!("string_{string_id}")),
-        }
     }
 }
 
@@ -399,6 +434,7 @@ fn extended_type(type_: &Type) -> qbe::Type {
         Type::I64 => Long,
         Type::Bool => Byte,
         Type::Pointer(_) => Long,
+        Type::FunctionPointer(..) => Long,
         Type::Struct(_, _) => Long,
         Type::Void => unreachable!(),
         Type::TypeVariable(_) => Long,
@@ -418,6 +454,7 @@ fn abi_type(type_: &Type, aggregates: &[Option<Arc<TypeDef>>]) -> qbe::Type {
         Type::I64 => Long,
         Type::Bool => UnsignedByte,
         Type::Pointer(_) => Long,
+        Type::FunctionPointer(..) => Long,
         Type::Struct(struct_id, _) => {
             qbe::Type::Aggregate(Arc::clone(aggregates[*struct_id].as_ref().unwrap()))
         }
@@ -439,6 +476,7 @@ fn load_type(type_: &Type) -> qbe::Type {
         Type::I64 => Long,
         Type::Bool => UnsignedByte,
         Type::Pointer(_) => Long,
+        Type::FunctionPointer(..) => Long,
         Type::Struct(_, _) => Long,
         Type::Void => unreachable!(),
         Type::TypeVariable(_) => unreachable!(),
